@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
+from enum import Enum, auto
 
 import cv2
 import mediapipe as mp
@@ -17,6 +18,14 @@ from mediapipe.tasks.python.vision import (
     drawing_styles,
     drawing_utils,
 )
+
+class Stage(Enum):
+    CALIB_OPEN = auto()
+    CALIB_PINCH = auto()
+    CALIB_FIST = auto()
+    CALIB_TAPPING = auto()
+    CALIB_CLENCHING = auto()
+    SUMMARY = auto()
 
 @dataclass(frozen=True)
 class TrackerConfig:
@@ -33,12 +42,47 @@ class TrackerConfig:
 
     exit_key: int = 27                 # ESC
 
+WRITST=0
+THUMB_TIP=4
+INDEX_TIP=8
+MIDDLE_MCP=9
+FINGER_TIPS=(8, 12, 16, 20)
+
+def ComputeHandMetrics(raw_coords: np.ndarray, width: int, height: int) -> tuple[float, float]:
+    pts = raw_coords[:, :2]*np.array([width, height], dtype=np.float64)
+    palm_size = float(np.linalg.norm(pts[MIDDLE_MCP])-pts[WRIST])
+    if palm_size < 1e-6:
+        return 0.0, 0.0
+    tap_ratio = float(np.linalg.norm(pts[THUMB_TIP]-pts[INDEX_TIP]))/palm_size
+    tip_dists = [np.linalg.norm(pts[i]-pts[WRIST]) for i in FINGER_TIPS]
+    clench_ratio = float(np.mean(tip_dists))/palm_size
+
+    return tap_ratio, clench_ratio
+
+@dataclass
+class CalibrationProfile:
+    hand_label: str = "Unknown"
+    tap_min: float = 0.0
+    tap_max: float = 1.0
+    clench_min: float = 0.0
+    clench_max: float = 1.0
+
+    @staticmethod
+    def _norm(val: float, low: float, high: float):
+        return float(np.clip((cal-low)/max(high-low, 1e-6), 0.0, 1.0))
+    
+    def norm_finger_tap(self, ratio: float) -> float:
+        return self._norm(ratio, self.tap_min, self.tap_max)
+    
+    def norm_hand_clench(self, ratio: float) -> float:
+        return self._norm(ratio, self.clench_min, self.clench_max)
 
 @dataclass
 class TrackedHand:
     label: str
     landmarks: list[NormalizedLandmark]
     coords: np.ndarray  # Shape (21, 3): smoothed (x, y, z) coordinates
+    raw_coords: np.ndarray
 
 class OneEuroFilter:
     def __init__(

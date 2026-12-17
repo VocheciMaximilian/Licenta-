@@ -18,6 +18,7 @@ from mediapipe.tasks.python.vision import (
     drawing_styles,
     drawing_utils,
 )
+from camera import open_tuned_camera
 
 class Stage(Enum):
     CALIB_OPEN = auto()
@@ -548,7 +549,7 @@ def draw_hud(bgr_frame: np.ndarray, session: AssessmentSession, hand_detected: b
         _draw_progress(bgr_frame, session.progress, session.status_text(hand_detected), bar_color)
 
 def run(config: TrackerConfig) -> None:
-    cap = cv2.VideoCapture(config.camera_index)
+    cap, cam_info = open_tuned_camera(config.camera_index)
     if not cap.isOpened():
         raise RuntimeError(f"Could not open camera at index {config.camera_index}.")
 

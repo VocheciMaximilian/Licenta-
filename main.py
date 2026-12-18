@@ -45,6 +45,10 @@ class AssessmentSession:
     TEST_DURATION = 10.0
     PAUSE_DURATION = 3.0
 
+    MIN_PROMINENCE = 0.15
+    MAX_VALLEY = 0.55
+    MIN_INTERVAL = 0.10
+
     def __init__(self) -> None:
         self.reset()
 
@@ -57,9 +61,32 @@ class AssessmentSession:
         self._calib_tap: list[float] = []
         self._calib_clench: list[float] = []
 
-        self.tapping = TestRecorder()
-        self.clenching = TestRecorder()
+        self.live_tap_ratio = 0.0
+        self.live_clench_ratio = 0.0
+
+        self.tapping = TestRecorder(self.MIN_PROMINENCE, self.MAX_VALLEY, self.MIN_INTERVAL)
+        self.clenching = TestRecorder(self.MIN_PROMINENCE, self.MAX_VALLEY, self.MIN_INTERVAL)
         self.results: dict[str, TestMetrics] = {}
+
+    @property
+    def active_recorder(self) -> TestRecorder | None:
+        if self.stage == Stage.TEST_TAPPING:
+            return self.tapping
+        if self.stage == Stage.TEST_CLENCHING:
+            return self.clenching
+        return None
+
+    @property
+    def live_norm_value(self) -> float:
+        if self.stage == Stage.TEST_TAPPING:
+            return self.profile.norm_finger_tap(self.live_tap_ratio)
+        if self.stage == Stage.TEST_CLENCHING:
+            return self.profile.norm_hand_clench(self.live_clench_ratio)
+        return 0.0
+
+    def set_live_ratios(self, tap_ratio: float, clench_ratio: float) -> None:
+        self.live_tap_ratio = tap_ratio
+        self.live_clench_ratio = clench_ratio
 
     @property
     def is_paused(self) -> bool:
@@ -190,12 +217,12 @@ class TrackerConfig:
     num_hands: int = 1
     min_confidence: float = 0.6
 
-    min_cutoff: float = 1.0            # Lower = less jitter when still
-    beta: float = 0.05                 # Higher = less lag when moving fast
-    d_cutoff: float = 1.0              # Derivative cutoff frequency
-    filter_reset_timeout: float = 0.3  # Seconds before resetting a lost hand's filter
+    min_cutoff: float = 1.0
+    beta: float = 0.05
+    d_cutoff: float = 1.0
+    filter_reset_timeout: float = 0.3
 
-    exit_key: int = 27                 # ESC
+    exit_key: int = 27
 
 
 WRIST = 0
@@ -233,25 +260,73 @@ class TestMetrics:
 
 
 class CycleCounter:
-    def __init__(self, close_thresh: float = 0.25, open_thresh: float = 0.55) -> None:
-        self.close_thresh = close_thresh
-        self.open_thresh = open_thresh
-        self.is_closed = False
+    def __init__(
+        self,
+        min_prominence: float = 0.15,
+        max_valley: float = 0.55,
+        min_interval: float = 0.10,
+    ) -> None:
+        self.min_prominence = min_prominence
+        self.max_valley = max_valley
+        self.min_interval = min_interval
+
+        self._closing = True
+        self._extreme_val: float | None = None
+        self._extreme_t = 0.0
+        self.last_value = 0.0
         self.count = 0
         self.valley_times: list[float] = []
 
+    @property
+    def state_label(self) -> str:
+        return "CLOSING" if self._closing else "OPENING"
+
+    @property
+    def swing(self) -> float:
+        if self._extreme_val is None:
+            return 0.0
+        return abs(self.last_value - self._extreme_val)
+
     def update(self, t: float, value: float) -> None:
-        if not self.is_closed and value < self.close_thresh:
-            self.is_closed = True
-            self.valley_times.append(t)
-        elif self.is_closed and value > self.open_thresh:
-            self.is_closed = False
-            self.count += 1
+        self.last_value = value
+        if self._extreme_val is None:
+            self._extreme_val = value
+            self._extreme_t = t
+            return
+
+        if self._closing:
+            if value < self._extreme_val:
+                self._extreme_val = value
+                self._extreme_t = t
+            elif value - self._extreme_val >= self.min_prominence:
+                enough_time = (
+                    not self.valley_times
+                    or (self._extreme_t - self.valley_times[-1]) >= self.min_interval
+                )
+                if self._extreme_val <= self.max_valley and enough_time:
+                    self.valley_times.append(self._extreme_t)
+                    self.count += 1
+                self._closing = False
+                self._extreme_val = value
+                self._extreme_t = t
+        else:
+            if value > self._extreme_val:
+                self._extreme_val = value
+                self._extreme_t = t
+            elif self._extreme_val - value >= self.min_prominence:
+                self._closing = True
+                self._extreme_val = value
+                self._extreme_t = t
 
 
 class TestRecorder:
-    def __init__(self, close_thresh: float = 0.25, open_thresh: float = 0.55) -> None:
-        self.counter = CycleCounter(close_thresh, open_thresh)
+    def __init__(
+        self,
+        min_prominence: float = 0.15,
+        max_valley: float = 0.55,
+        min_interval: float = 0.10,
+    ) -> None:
+        self.counter = CycleCounter(min_prominence, max_valley, min_interval)
         self.samples: list[tuple[float, float]] = []
 
     @property
@@ -345,8 +420,8 @@ class CalibrationProfile:
 class TrackedHand:
     label: str
     landmarks: list[NormalizedLandmark]
-    coords: np.ndarray      # Shape (21, 3): smoothed (x, y, z) coordinates
-    raw_coords: np.ndarray  # Shape (21, 3): unfiltered (x, y, z) coordinates
+    coords: np.ndarray
+    raw_coords: np.ndarray
 
 class OneEuroFilter:
     def __init__(
@@ -540,6 +615,40 @@ def _draw_summary(frame: np.ndarray, results: dict[str, TestMetrics]) -> None:
         y += 38
 
 
+def _draw_tuning_bar(frame: np.ndarray, session: AssessmentSession) -> None:
+    height, width = frame.shape[:2]
+    cv2.rectangle(frame, (0, height - 64), (width, height), COLOR_BG, -1)
+
+    recorder = session.active_recorder
+    if recorder is not None:
+        val = session.live_norm_value
+        counter = recorder.counter
+        bar_w = width - 28
+        bar_y1, bar_y2 = height - 54, height - 40
+        cv2.rectangle(frame, (14, bar_y1), (14 + bar_w, bar_y2), COLOR_TRACK, -1)
+        cv2.rectangle(frame, (14, bar_y1), (14 + int(bar_w * val), bar_y2), COLOR_FILL, -1)
+
+        valley_x = 14 + int(bar_w * counter.max_valley)
+        cv2.line(frame, (valley_x, bar_y1 - 3), (valley_x, bar_y2 + 3), COLOR_PAUSE, 2)
+
+        if session.stage == Stage.TEST_TAPPING:
+            cal_min, cal_max = session.profile.tap_min, session.profile.tap_max
+        else:
+            cal_min, cal_max = session.profile.clench_min, session.profile.clench_max
+
+        info = (
+            f"val={val:.2f} | swing={counter.swing:.2f}/{counter.min_prominence:.2f} | "
+            f"max_v={counter.max_valley:.2f} | {counter.state_label} | cal=[{cal_min:.2f}..{cal_max:.2f}]"
+        )
+        cv2.putText(frame, info, (14, height - 14), HUD_FONT, 0.45, COLOR_WHITE, 1)
+    else:
+        info = (
+            f"raw tap={session.live_tap_ratio:.2f} | raw clench={session.live_clench_ratio:.2f} | "
+            f"prom={session.MIN_PROMINENCE:.2f} | max_v={session.MAX_VALLEY:.2f}"
+        )
+        cv2.putText(frame, info, (14, height - 24), HUD_FONT, 0.48, COLOR_WHITE, 1)
+
+
 def draw_hud(bgr_frame: np.ndarray, session: AssessmentSession, hand_detected: bool) -> None:
     _draw_banner(bgr_frame, session.banner_text())
     if session.stage == Stage.SUMMARY:
@@ -547,6 +656,7 @@ def draw_hud(bgr_frame: np.ndarray, session: AssessmentSession, hand_detected: b
     else:
         bar_color = COLOR_PAUSE if session.is_paused else COLOR_FILL
         _draw_progress(bgr_frame, session.progress, session.status_text(hand_detected), bar_color)
+        _draw_tuning_bar(bgr_frame, session)
 
 def run(config: TrackerConfig) -> None:
     cap, cam_info = open_tuned_camera(config.camera_index)
@@ -570,11 +680,16 @@ def run(config: TrackerConfig) -> None:
                 rgb_frame = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
                 hands = tracker.process(rgb_frame)
 
+                if hands:
+                    h, w = rgb_frame.shape[:2]
+                    tap_ratio, clench_ratio = compute_hand_metrics(hands[0].raw_coords, w, h)
+                    session.set_live_ratios(tap_ratio, clench_ratio)
+                else:
+                    tap_ratio, clench_ratio = 0.0, 0.0
+
                 if session.is_paused:
                     session.tick_pause(dt)
                 elif hands:
-                    h, w = rgb_frame.shape[:2]
-                    tap_ratio, clench_ratio = compute_hand_metrics(hands[0].raw_coords, w, h)
                     session.update(dt, hands[0].label, tap_ratio, clench_ratio)
 
                 display_bgr = cv2.cvtColor(draw_hands(rgb_frame, hands), cv2.COLOR_RGB2BGR)
